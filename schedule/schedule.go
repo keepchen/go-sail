@@ -1,8 +1,11 @@
 package schedule
 
 import (
+	"context"
 	"fmt"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	redisLib "github.com/go-redis/redis/v8"
@@ -21,6 +24,11 @@ type CancelFunc func()
 
 // Scheduler scheduler
 type Scheduler interface {
+	// AlignToClock aligns fixed intervals to the first Unix epoch multiple
+	// strictly after registration. For example, EveryMinute registered at
+	// 10:03:27 first runs at 10:04:00. RunAfter and RunAt are unaffected.
+	// Alignment requires no Redis connection and does not prevent overlap.
+	AlignToClock() ContextScheduler
 	// WithoutOverlapping prevents task overlap by disallowing concurrent execution
 	//
 	// Only one execution of a task may be running at a time
@@ -113,25 +121,31 @@ type Scheduler interface {
 	LastDayOfWeek() (cancel CancelFunc)
 }
 
+// ContextScheduler adds per-job lease options to Scheduler.
+// Set lock options before chaining RunOnceImmediately or a trigger.
+type ContextScheduler interface {
+	Scheduler
+	WithoutOverlappingWithOptions(opts ...utils.LockOption) Scheduler
+}
+
 // taskJob task
 type taskJob struct {
 	name               string
-	task               func()
-	wrappedTaskFunc    func()
-	interval           time.Duration
+	task               func(context.Context) error
+	lockOptions        []utils.LockOption
 	lockerKey          string
-	lockedByMe         bool
-	running            bool
-	runningMux         sync.RWMutex
+	runningCount       atomic.Int64
+	executing          atomic.Bool
 	withoutOverlapping bool
-	cancelFunc         CancelFunc
 	cancelTaskChan     chan struct{}
 	cancelOnce         sync.Once
-	mux                sync.RWMutex
+	ready              chan struct{}
+	readyOnce          sync.Once
 	runOnceImmediately bool
+	alignToClock       bool
 }
 
-var _ Scheduler = &taskJob{}
+var _ ContextScheduler = &taskJob{}
 
 type taskJobPool struct {
 	mux  *sync.RWMutex
@@ -167,6 +181,8 @@ var (
 // SetRedisClientOnce sets the Redis connection client
 func SetRedisClientOnce(client redisLib.UniversalClient) {
 	setRedisOnce.Do(func() {
+		taskSchedules.mux.Lock()
+		defer taskSchedules.mux.Unlock()
 		redisClients = []redisLib.UniversalClient{client}
 	})
 }
@@ -194,25 +210,21 @@ func NewJob(name string, task func()) Scheduler {
 //
 // Panics if name is duplicated
 func Job(name string, task func()) Scheduler {
+	return NewJobWithContext(name, func(context.Context) error {
+		task()
+		return nil
+	})
+}
+
+// NewJobWithContext registers a task with a context scoped to each run.
+// A lost lease cancels the context. Stopping the schedule lets active work finish.
+func NewJobWithContext(name string, task func(context.Context) error) ContextScheduler {
 	job := &taskJob{
 		name:           name,
 		lockerKey:      generateJobNameKey(name),
 		task:           task,
 		cancelTaskChan: make(chan struct{}),
-		cancelOnce:     sync.Once{},
-	}
-
-	job.cancelFunc = func() {
-		job.cancelOnce.Do(func() {
-			go func() {
-				job.cancelTaskChan <- struct{}{}
-				close(job.cancelTaskChan)
-				taskSchedules.mux.Lock()
-				delete(taskSchedules.pool, job.lockerKey)
-				taskSchedules.mux.Unlock()
-				fmt.Printf("[GO-SAIL] <Schedule> cancel job {%s} successfully\n", job.name)
-			}()
-		})
+		ready:          make(chan struct{}),
 	}
 
 	taskSchedules.mux.Lock()
@@ -227,24 +239,21 @@ func Job(name string, task func()) Scheduler {
 	return job
 }
 
-// WithoutOverlapping prevents task overlap by disallowing concurrent execution
-//
-// Only one execution of a task may be running at a time
-//
-// # Note: this method uses a Redis lock to ensure 'global' uniqueness,
-//
-// so initialize the Redis connection first with redis.InitRedis or
-//
-// redis.InitRedisCluster
+// WithoutOverlapping skips a trigger while another execution holds the lock.
 func (j *taskJob) WithoutOverlapping() Scheduler {
-	j.withoutOverlapping = true
+	return j.WithoutOverlappingWithOptions()
+}
 
+// WithoutOverlappingWithOptions skips contention and renews the acquired lease.
+func (j *taskJob) WithoutOverlappingWithOptions(opts ...utils.LockOption) Scheduler {
+	j.withoutOverlapping = true
+	j.lockOptions = slices.Clone(opts)
 	return j
 }
 
 // RunOnceImmediately runs once immediately
 //
-// Run once immediately after successful registration, before the scheduled trigger
+// # Run once immediately after successful registration, before the scheduled trigger
 //
 // # Note:
 //
@@ -263,9 +272,7 @@ func JobIsRunning(jobName string) bool {
 	)
 	taskSchedules.mux.RLock()
 	if job, ok := taskSchedules.pool[name]; ok {
-		job.runningMux.RLock()
-		running = job.running
-		job.runningMux.RUnlock()
+		running = job.runningCount.Load() > 0
 	}
 	taskSchedules.mux.RUnlock()
 
@@ -295,27 +302,7 @@ func Call(jobName string, mandatory bool) {
 		fmt.Printf("[GO-SAIL] <Schedule> call job {%s} failed,cause job not registered.\n", jobName)
 		return
 	}
-	if mandatory {
-		job.task()
-	} else {
-		ticker := time.NewTicker(time.Millisecond * 500)
-		retryTimes := 0
-		defer ticker.Stop()
-		for range ticker.C {
-			job.mux.RLock()
-			wrappedTaskFunc := job.wrappedTaskFunc
-			job.mux.RUnlock()
-			if wrappedTaskFunc != nil {
-				wrappedTaskFunc()
-				break
-			}
-			retryTimes++
-
-			if retryTimes > 2 {
-				break
-			}
-		}
-	}
+	job.call(mandatory)
 }
 
 // MustCall starts a task manually
@@ -342,25 +329,5 @@ func MustCall(jobName string, mandatory bool) {
 	if job == nil {
 		panic(fmt.Errorf("job name: %s not registered", jobName))
 	}
-	if mandatory {
-		job.task()
-	} else {
-		ticker := time.NewTicker(time.Millisecond * 500)
-		retryTimes := 0
-		defer ticker.Stop()
-		for range ticker.C {
-			job.mux.RLock()
-			wrappedTaskFunc := job.wrappedTaskFunc
-			job.mux.RUnlock()
-			if wrappedTaskFunc != nil {
-				wrappedTaskFunc()
-				break
-			}
-			retryTimes++
-
-			if retryTimes > 2 {
-				break
-			}
-		}
-	}
+	job.call(mandatory)
 }

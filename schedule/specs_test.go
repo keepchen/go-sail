@@ -3,7 +3,6 @@ package schedule
 import (
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/robfig/cron/v3"
 )
@@ -14,6 +13,7 @@ func TestCronJobRegistration(t *testing.T) {
 		register func(Scheduler) CancelFunc
 		want     string
 	}{
+		{"AlignedRunAt", func(j Scheduler) CancelFunc { return j.AlignToClock().RunAt("17 * * * * *") }, "2026-11-02T09:00:17Z"},
 		{"RunAtFiveFields", func(j Scheduler) CancelFunc { return j.RunAt("* * * * *") }, "2026-11-02T09:01:00Z"},
 		{"RunAtSixFields", func(j Scheduler) CancelFunc { return j.RunAt(EveryMinute) }, "2026-11-02T09:01:00Z"},
 		{"RunAtSeconds", func(j Scheduler) CancelFunc { return j.RunAt("*/5 * * * * *") }, "2026-11-02T09:00:05Z"},
@@ -38,19 +38,12 @@ func TestCronJobRegistration(t *testing.T) {
 			cancel := tt.register(job)
 			t.Cleanup(func() {
 				cancel()
-				// Cancellation is asynchronous. Wait for it so repeated test runs do not
-				// leave duplicate names or pending entries in the shared scheduler.
-				deadline := time.Now().Add(time.Second)
-				for time.Now().Before(deadline) {
-					taskSchedules.mux.RLock()
-					_, exists := taskSchedules.pool[generateJobNameKey(t.Name())]
-					taskSchedules.mux.RUnlock()
-					if !exists {
-						return
-					}
-					time.Sleep(time.Millisecond)
+				taskSchedules.mux.RLock()
+				_, exists := taskSchedules.pool[generateJobNameKey(t.Name())]
+				taskSchedules.mux.RUnlock()
+				if exists {
+					t.Error("job was not removed after cancellation")
 				}
-				t.Error("job was not removed after cancellation")
 			})
 			var added []cron.Entry
 			for _, entry := range cronJob.Entries() {

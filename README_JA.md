@@ -199,6 +199,19 @@ func TodoSomething() {
   sail.Schedule("todoSomething", fn).Daily()
 }
 ```
+- 時刻に合わせた定期実行
+```go
+func ScheduleStatistics(run func()) func() {
+    return sail.Schedule("statistics", run).AlignToClock().EveryMinute()
+}
+```
+
+このタスクを 10:03:27 に登録すると、初回の実行予定時刻は 10:04:00 になります。`AlignToClock()` を省略すると 10:04:27 です。実行時刻ちょうどに登録した場合は、次の実行時刻まで待ちます。登録直後にも実行するには `RunOnceImmediately()` を併用します。
+
+- 時刻の調整は固定間隔のタスクにのみ適用されます。`RunAfter` と `RunAt` の動作は変わりません。Unix エポック（UTC）を起点とするため、`Every(7*time.Minute)` は正時をまたいでも 7 分間隔を維持します。`Daily`、`Weekly`、`Monthly`、`Yearly` の間隔はそれぞれ 24 時間、7 日、30 日、365 日です。現地の暦に合わせるには `RunAt` を使います。
+- 実行予定時刻を複数回過ぎた場合は、まとめて 1 回だけ実行し、次の予定時刻から通常の周期に戻ります。時計が戻っても、実行済みの時刻に再び起動しないよう、次の予定時刻を維持します。長時間待機する場合は、毎分システム時刻を確認します。
+- 時刻の調整に Redis は不要です。各インスタンスが自身の時計を使うため、実際の開始時刻にはずれが生じることがあります。`WithoutOverlapping()` を併用すると同時実行を防げますが、同じ周期内で複数のインスタンスが順に実行することはあります。
+
 - Linux Crontab形式
 ```go
 func TodoSomething() {
@@ -206,13 +219,33 @@ func TodoSomething() {
   sail.Schedule("todoSomething", fn).RunAt("*/5 * * * *")
 }
 ```
-- レース検出
+- タスクの重複実行を防ぐ
 ```go
 func TodoSomething() {
   fn := func() { ... }
-  sail.Schedule("todoSomething", fn).Withoutoverlapping().RunAt("*/5 * * * *")
+  sail.Schedule("todoSomething", fn).WithoutOverlapping().RunAt("*/5 * * * *")
 }
 ```
+
+リースの喪失を検知するには `sail.ScheduleWithContext` を使います。ロックのオプションは、実行時刻の指定や `RunOnceImmediately()` の呼び出しより前に設定してください。
+
+```go
+func ScheduleSettlement(run func(context.Context) error) func() {
+    return sail.ScheduleWithContext("settlement", run).
+        AlignToClock().
+        WithoutOverlappingWithOptions(
+            sail.WithTTL(30*time.Second),
+            sail.WithRenewalInterval(5*time.Second),
+        ).
+        EveryMinute()
+}
+```
+
+- スケジューラは `sail.SetRedisClient(client).ForSchedule()` で指定したクライアントを使います。未指定の場合はデフォルトの Redis クライアントを使います。重複実行の防止を有効にしないタスクには Redis は不要です。
+- `WithoutOverlapping()` と `WithoutOverlappingWithOptions()` はどちらも RedisLockerV2 を使います。ロックが使用中の場合は、待ち行列に入れずにその回の実行をスキップします。排他制御は実行中に限られるため、同じ時間枠内で順に複数回実行されることがあります。
+- コールバックの `ctx` をデータベース操作や HTTP リクエストに渡してください。リースを失った場合は `context.Cause(ctx)` で原因を確認できます。従来の `func()` コールバックではリースの喪失を検知できません。重要な書き込みには冪等性の確保やバージョンチェックが必要です。
+- 戻り値のキャンセル関数は、以降のスケジュール実行を停止します。実行中のタスクは、処理が終了するかリースを失うまで更新を続けます。コールバックのエラーはログに記録されます。手動呼び出しで `mandatory=true` を指定すると、排他制御を行いません。
+
 ### 分散ロック
 ```go
 func UpdateUserBalance() {
@@ -223,6 +256,41 @@ func UpdateUserBalance() {
   ...
 }
 ```
+
+#### RedisLockerV2
+
+V2 は `sail.SetRedisClient(client).ForRedisLocker()` の設定を引き継ぎます。ロックを取得するたびに固有の所有者トークンが発行されます。どちらの API でもフレームワークが自動でリースを更新します。デフォルトの有効期間は 10 秒で、毎秒まとめて更新します。
+
+コールバック方式では、関数が戻ったときや panic が発生したときにロックの解放を試みます。`TryWithLock` は取得を 1 回だけ試み、ロックが使用中の場合は `sail.ErrLockNotAcquired` を返します。
+
+```go
+func WithOrder(ctx context.Context, key string, work func(context.Context) error) error {
+    return sail.RedisLockerV2().WithLock(ctx, key, work,
+        sail.WithTTL(30*time.Second),
+        sail.WithRenewalInterval(5*time.Second),
+        sail.WithAcquireTimeout(2*time.Second))
+}
+```
+
+オプションは `[]sail.LockOption` にまとめられます。エラーの判定には `errors.Is(err, sail.ErrLockNotAcquired)` のように `errors.Is` を使います。ほかに `sail.ErrInvalidLockOptions`、`sail.ErrLockLost`、`sail.ErrLockExpired`、`sail.ErrLockRenewalFailed` があります。正常に解放した後は `lease.Err()` が `sail.ErrLockReleased` を返します。
+
+解放のタイミングを自分で制御するには、`Acquire` または取得を 1 回だけ試みる `TryAcquire` を使います。
+
+```go
+func TryOrder(ctx context.Context, key string, work func(context.Context) error) (err error) {
+    lease, err := sail.RedisLockerV2().TryAcquire(ctx, key)
+    if err != nil {
+        return err
+    }
+    defer func() { err = errors.Join(err, lease.Release()) }()
+    return work(lease.Context())
+}
+```
+
+- `sail.WithAcquireTimeout` はロック取得の待ち時間だけを制限します。親コンテキストは処理全体に適用されます。取得を待つ API は、競合時にデフォルトで 100 ミリ秒ごとに再試行し、Redis のエラーは直ちに返します。
+- `sail.WithTTL` には 4 ミリ秒以上の値をミリ秒単位の整数で指定します。デフォルトの更新間隔は 1 秒と TTL/4 のうち短い方です。`sail.WithRenewalInterval` で 1 ミリ秒から TTL/3 までの範囲に設定できます。
+- 更新を確認できない場合、所有者が変わった場合、または最後に成功した取得・更新リクエストの送信から TTL の 80% が経過した場合、フレームワークは処理用のコンテキストをキャンセルします。原因は `context.Cause(ctx)` または `lease.Err()` で確認できます。コールバックの終了後にロックが解放されるため、保護対象の処理はすべてコールバック内で完了させてください。
+- キャンセルしても確定済みの書き込みは取り消せません。重要な操作では、更新先でバージョンを確認するか、冪等性を確保してください。コールバックが成功しても解放に失敗することがあるため、解放エラーだけを理由に処理を自動で再実行しないでください。
 
 ## ドキュメント
 [https://go-sail.dev](https://go-sail.dev)  
@@ -267,8 +335,9 @@ func UpdateUserBalance() {
     - キャンセル可能
     - 単発実行
     - 定期実行
+    - 時刻に合わせた定期実行
     - Linux Crontab形式
-    - レース検出
+    - タスクの重複実行を防ぐ
 - [x] テレメトリ・オブザーバビリティ
   - 呼び出しチェーントレース
   - Prometheus
