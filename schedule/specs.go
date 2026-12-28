@@ -2,14 +2,14 @@ package schedule
 
 import (
 	"fmt"
+	"sync"
 
-	"github.com/keepchen/go-sail/v3/utils"
 	"github.com/robfig/cron/v3"
 )
 
 // RunAt runs at a specified time
 //
-// Run tasks repeatedly at a specified time
+// # Run tasks repeatedly at a specified time
 //
 // crontabExpr supports five- and six-field expressions; omitted seconds default to 0.
 //
@@ -22,48 +22,17 @@ func (j *taskJob) RunAt(crontabExpr string) (cancel CancelFunc) {
 		cronJob.Start()
 	})
 
-	//Since AddFunc starts a goroutine internally, call the method here synchronously
-	j.wrappedTaskFunc = func() {
-		j.running = true
-
-		defer func() {
-			j.running = false
-		}()
-
-		if !j.withoutOverlapping {
-			j.task()
-			return
-		}
-		if utils.RedisLocker(redisClients...).TryLock(j.lockerKey) {
-			defer func() {
-				utils.RedisLocker(redisClients...).Unlock(j.lockerKey)
-				j.lockedByMe = false
-			}()
-			j.lockedByMe = true
-			j.task()
-		}
-	}
-
-	if j.runOnceImmediately {
-		go j.wrappedTaskFunc()
-	}
-
-	jobID, jobErr := cronJob.AddFunc(crontabExpr, j.wrappedTaskFunc)
+	jobID, jobErr := cronJob.AddFunc(crontabExpr, j.trigger)
 	if jobErr != nil {
-		fmt.Printf("[GO-SAIL] <Schedule> add job {%s} failed: %v\n", j.name, jobErr.Error())
+		fmt.Printf("[GO-SAIL] <Schedule> add job {%s} failed: %v\n", j.name, jobErr)
 	}
-
-	cancel = func() {
-		go func() {
+	j.start()
+	return sync.OnceFunc(func() {
+		j.cancel()
+		if jobErr == nil {
 			cronJob.Remove(jobID)
-			taskSchedules.mux.Lock()
-			delete(taskSchedules.pool, j.lockerKey)
-			taskSchedules.mux.Unlock()
-			fmt.Printf("[GO-SAIL] <Schedule> cancel job {%s} successfully\n", j.name)
-		}()
-	}
-
-	return
+		}
+	})
 }
 
 // TenClockAtWeekday runs at 10:00 every weekday (Monday-Friday)

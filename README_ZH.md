@@ -197,6 +197,19 @@ func TodoSomething() {
   sail.Schedule("todoSomething", fn).Daily()
 }
 ```
+- 按时钟刻度对齐的周期任务
+```go
+func ScheduleStatistics(run func()) func() {
+    return sail.Schedule("statistics", run).AlignToClock().EveryMinute()
+}
+```
+
+在 10:03:27 注册上述任务，首个计划执行时间为 10:04:00。省略 `AlignToClock()` 时仍为 10:04:27。恰好在刻度上注册时等待下一个刻度，需要立即执行可叠加 `RunOnceImmediately()`。
+
+- 仅影响固定周期方法，`RunAfter` 和 `RunAt` 沿用原有规则。以 Unix 纪元 UTC 为起点，`Every(7*time.Minute)` 跨小时仍保持 7 分钟的计划间隔。`Daily`、`Weekly`、`Monthly`、`Yearly` 仍为 24 小时、7 天、30 天、365 天。按本地日历执行请使用 `RunAt`。
+- 错过多个刻度时只触发一次，然后等待下一个未来刻度。时钟回拨时保留已排定的下一刻度，避免本次调度重复派发。长周期等待每分钟复核系统时间。
+- 对齐不依赖 Redis。各实例按各自系统时钟调度，实际启动时间可能有偏差。可叠加 `WithoutOverlapping()` 防止并发重叠，不能由此保证每个刻度全局仅执行一次。
+
 - Linux Crontab风格的
 ```go
 func TodoSomething() {
@@ -204,13 +217,33 @@ func TodoSomething() {
   sail.Schedule("todoSomething", fn).RunAt("*/5 * * * *")
 }
 ```
-- 竞态检测
+- 防止任务重叠
 ```go
 func TodoSomething() {
   fn := func() { ... }
-  sail.Schedule("todoSomething", fn).Withoutoverlapping().RunAt("*/5 * * * *")
+  sail.Schedule("todoSomething", fn).WithoutOverlapping().RunAt("*/5 * * * *")
 }
 ```
+
+需要感知租约失效时，使用 `sail.ScheduleWithContext`。在设置触发时间或调用 `RunOnceImmediately()` 前配置锁参数。
+
+```go
+func ScheduleSettlement(run func(context.Context) error) func() {
+    return sail.ScheduleWithContext("settlement", run).
+        AlignToClock().
+        WithoutOverlappingWithOptions(
+            sail.WithTTL(30*time.Second),
+            sail.WithRenewalInterval(5*time.Second),
+        ).
+        EveryMinute()
+}
+```
+
+- 调度器沿用 `sail.SetRedisClient(client).ForSchedule()`，未指定时使用默认 Redis。普通任务无需启用 Redis。
+- `WithoutOverlapping()` 和带参数的版本均使用 RedisLockerV2。锁被占用时跳过本次触发，不排队。互斥只覆盖执行期间，同一时间窗口内可能先后执行多次。
+- 将回调的 ctx 传给数据库或 HTTP 请求。丢锁时通过 `context.Cause(ctx)` 获取原因。旧版 `func()` 回调无法感知丢锁。关键写入仍需幂等或版本检查。
+- 返回的取消函数停止后续调度，已运行的任务继续续期直至结束或丢锁。回调错误会记录日志。手动调用传入 `mandatory=true` 会绕过互斥。
+
 ### 分布式锁
 ```go
 func UpdateUserBalance() {
@@ -221,6 +254,41 @@ func UpdateUserBalance() {
   ...
 }
 ```
+
+#### RedisLockerV2
+
+V2 沿用 `sail.SetRedisClient(client).ForRedisLocker()` 的配置。默认租约为 10 秒，每秒批量续期。每次成功获取都有独立的所有者标识。两种用法都由框架续期。
+
+回调模式会在函数返回或 panic 时尝试释放。使用 `TryWithLock` 可以只尝试一次，锁被占用时返回 `sail.ErrLockNotAcquired`。
+
+```go
+func WithOrder(ctx context.Context, key string, work func(context.Context) error) error {
+    return sail.RedisLockerV2().WithLock(ctx, key, work,
+        sail.WithTTL(30*time.Second),
+        sail.WithRenewalInterval(5*time.Second),
+        sail.WithAcquireTimeout(2*time.Second))
+}
+```
+
+配置项可组合为 `[]sail.LockOption`。使用 `errors.Is` 判断错误，例如 `errors.Is(err, sail.ErrLockNotAcquired)`。其他错误包括 `sail.ErrInvalidLockOptions`、`sail.ErrLockLost`、`sail.ErrLockExpired`、`sail.ErrLockRenewalFailed`。正常释放后，`lease.Err()` 返回 `sail.ErrLockReleased`。
+
+需要自行控制释放时机时，使用 `Acquire` 或只尝试一次的 `TryAcquire`。
+
+```go
+func TryOrder(ctx context.Context, key string, work func(context.Context) error) (err error) {
+    lease, err := sail.RedisLockerV2().TryAcquire(ctx, key)
+    if err != nil {
+        return err
+    }
+    defer func() { err = errors.Join(err, lease.Release()) }()
+    return work(lease.Context())
+}
+```
+
+- `sail.WithAcquireTimeout` 只限制等锁时间。传入的父 ctx 覆盖整个业务生命周期。默认在竞争时每 100 毫秒重试，Redis 错误直接返回。
+- `sail.WithTTL` 接受至少 4 毫秒的整毫秒值。默认续期间隔取 1 秒与 TTL/4 中较小值，也可用 `sail.WithRenewalInterval` 设置为 1 毫秒至 TTL/3。
+- 续期无法确认、所有者改变或自上次成功请求发出后达到 TTL 的 80% 时，框架取消业务 ctx。用 `context.Cause(ctx)` 或 `lease.Err()` 查看原因。回调退出后再释放，不能让受保护的任务脱离回调继续运行。
+- 取消不会撤销已提交的写入。关键操作仍需资源端版本检查或幂等约束。回调成功后解锁也可能报错，请勿据此直接重放业务。
 
 ## 文档
 [https://go-sail.dev](https://go-sail.dev)  
@@ -265,8 +333,9 @@ func UpdateUserBalance() {
   - 可取消的
   - 一次性的
   - 周期性的
+  - 按时钟刻度对齐的周期任务
   - Linux Crontab风格的
-  - 竞态检测
+  - 防止任务重叠
 - [x] 遥测与可观测性
   - 调用链追踪
   - Prometheus

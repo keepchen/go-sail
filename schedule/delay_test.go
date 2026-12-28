@@ -1,47 +1,34 @@
 package schedule
 
 import (
-	"fmt"
 	"testing"
 	"time"
 
-	"github.com/keepchen/go-sail/v3/lib/redis"
+	"github.com/stretchr/testify/require"
 )
 
-var sConf = redis.Conf{
-	Enable: true,
-	Endpoint: redis.Endpoint{
-		Host:     "127.0.0.1",
-		Port:     6379,
-		Username: "",
-		Password: "",
-	},
-	Database: 0,
-}
-
 func TestRunAfter(t *testing.T) {
-	t.Run("RunAfter", func(t *testing.T) {
-		NewJob("RunAfter", func() {
-			fmt.Println("RunAfter...")
-		}).RunAfter(time.Second)
-
-		time.Sleep(3 * time.Second)
-
-		_, err := redis.New(sConf)
-		if err == nil {
-			redis.InitRedis(sConf)
-
-			NewJob("RunAfter-WithoutOverlapping", func() {
-				fmt.Println("RunAfter...")
-			}).WithoutOverlapping().RunAfter(time.Second)
+	for _, locked := range []bool{false, true} {
+		name := "delay"
+		if locked {
+			name = "delay-locked"
 		}
-
-		time.Sleep(3 * time.Second)
-
-		cancel := NewJob("RunAfter2", func() {
-			fmt.Println("RunAfter2...")
-		}).RunAfter(time.Minute)
-
-		cancel()
-	})
+		t.Run(name, func(t *testing.T) {
+			m := scheduleRedis(t)
+			ran := make(chan struct{})
+			job := NewJob(t.Name(), func() { close(ran) })
+			if locked {
+				job.WithoutOverlapping()
+			}
+			cancel := job.RunAfter(time.Millisecond)
+			defer cancel()
+			waitScheduleSignal(t, ran)
+			require.Eventually(t, func() bool { return !m.Exists(generateJobNameKey(t.Name())) && !JobIsRunning(t.Name()) }, time.Second, time.Millisecond)
+			cancel() // Must also work after the one-shot timer has fired.
+			require.Panics(t, func() { MustCall(t.Name(), true) })
+		})
+	}
+	cancel := NewJob(t.Name(), func() { t.Error("canceled timer ran") }).RunAfter(time.Hour)
+	cancel()
+	require.Panics(t, func() { MustCall(t.Name(), true) })
 }

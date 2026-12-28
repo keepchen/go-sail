@@ -2,12 +2,12 @@ package schedule
 
 import (
 	"fmt"
-	"net"
-	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/keepchen/go-sail/v3/lib/redis"
+	"github.com/stretchr/testify/require"
 )
 
 func TestEvery(t *testing.T) {
@@ -221,20 +221,26 @@ func TestYearly(t *testing.T) {
 }
 
 func TestWithoutOverlapping(t *testing.T) {
-	t.Run("WithoutOverlapping", func(t *testing.T) {
-		conn, err := net.Dial("tcp", net.JoinHostPort(sConf.Host, strconv.Itoa(sConf.Port)))
-		if err != nil {
-			return
+	m := scheduleRedis(t)
+	started, finish := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish) })
+	defer release()
+	var calls atomic.Int64
+	job := NewJob(t.Name(), func() {
+		if calls.Add(1) == 1 {
+			close(started)
+			<-finish
 		}
-		_ = conn.Close()
-		redis.InitRedis(sConf)
-
-		cancel := NewJob("Yearly", func() {
-			fmt.Println("Yearly...")
-		}).WithoutOverlapping().EverySecond()
-
-		cancel()
-	})
+	}).WithoutOverlapping()
+	cancel := job.Every(time.Millisecond)
+	defer cancel()
+	waitScheduleSignal(t, started)
+	require.True(t, JobIsRunning(t.Name()))
+	require.True(t, m.Exists(generateJobNameKey(t.Name())))
+	cancel()
+	release()
+	require.Eventually(t, func() bool { return !m.Exists(generateJobNameKey(t.Name())) }, time.Second, time.Millisecond)
+	require.EqualValues(t, 1, calls.Load())
 }
 
 func TestSetInterval(t *testing.T) {
@@ -248,50 +254,10 @@ func TestSetInterval(t *testing.T) {
 }
 
 func TestRun(t *testing.T) {
-	t.Run("Run", func(t *testing.T) {
-		conn, err := net.Dial("tcp", net.JoinHostPort(sConf.Host, strconv.Itoa(sConf.Port)))
-		if err != nil {
-			return
-		}
-		_ = conn.Close()
-		redis.InitRedis(sConf)
-
-		NewJob("Run", func() {
-			fmt.Println("Run...")
-		}).EverySecond()
-
-		time.Sleep(5 * time.Second)
-	})
-
-	t.Run("Run-withoutOverlapping", func(t *testing.T) {
-		conn, err := net.Dial("tcp", net.JoinHostPort(sConf.Host, strconv.Itoa(sConf.Port)))
-		if err != nil {
-			return
-		}
-		_ = conn.Close()
-		redis.InitRedis(sConf)
-
-		NewJob("Run-withoutOverlapping", func() {
-			fmt.Println("Run-withoutOverlapping...")
-		}).WithoutOverlapping().EverySecond()
-
-		time.Sleep(5 * time.Second)
-	})
-
-	t.Run("Run-Cancel", func(t *testing.T) {
-		conn, err := net.Dial("tcp", net.JoinHostPort(sConf.Host, strconv.Itoa(sConf.Port)))
-		if err != nil {
-			return
-		}
-		_ = conn.Close()
-		redis.InitRedis(sConf)
-
-		cancel := NewJob("Run-Cancel", func() {
-			fmt.Println("Run-Cancel...")
-		}).WithoutOverlapping().EverySecond()
-
-		cancel()
-
-		time.Sleep(5 * time.Second)
-	})
+	var calls atomic.Int64
+	cancel := NewJob(t.Name(), func() { calls.Add(1) }).Every(time.Millisecond)
+	defer cancel()
+	require.Eventually(t, func() bool { return calls.Load() >= 2 }, time.Second, time.Millisecond)
+	cancel()
+	require.Panics(t, func() { MustCall(t.Name(), true) })
 }

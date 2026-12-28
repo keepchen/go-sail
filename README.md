@@ -199,6 +199,19 @@ func TodoSomething() {
   sail.Schedule("todoSomething", fn).Daily()
 }
 ```
+- Clock-aligned intervals
+```go
+func ScheduleStatistics(run func()) func() {
+    return sail.Schedule("statistics", run).AlignToClock().EveryMinute()
+}
+```
+
+If you register this task at 10:03:27, the first scheduled run is at 10:04:00. Without `AlignToClock()`, it runs at 10:04:27. Registering exactly on a boundary schedules the first run for the next boundary. Add `RunOnceImmediately()` to run once at registration too.
+
+- Alignment applies only to fixed intervals. `RunAfter` and `RunAt` keep their existing behavior. Intervals are measured from the Unix epoch (UTC), so `Every(7*time.Minute)` keeps seven minutes between scheduled runs even across the hour. `Daily`, `Weekly`, `Monthly`, and `Yearly` still mean 24 hours, 7 days, 30 days, and 365 days. Use `RunAt` for local calendar schedules.
+- If several ticks are missed, the scheduler fires once and resumes at the next future boundary. If the clock moves backward, the scheduler keeps its pending target to avoid replaying ticks. During long waits, it checks the system clock once a minute.
+- Alignment works without Redis. Each instance uses its own clock, so actual start times can vary. Add `WithoutOverlapping()` to prevent concurrent runs. Multiple instances may still run sequentially within the same interval.
+
 - Linux Crontab style
 ```go
 func TodoSomething() {
@@ -206,13 +219,33 @@ func TodoSomething() {
   sail.Schedule("todoSomething", fn).RunAt("*/5 * * * *")
 }
 ```
-- Race detection
+- Prevent overlapping runs
 ```go
 func TodoSomething() {
   fn := func() { ... }
-  sail.Schedule("todoSomething", fn).Withoutoverlapping().RunAt("*/5 * * * *")
+  sail.Schedule("todoSomething", fn).WithoutOverlapping().RunAt("*/5 * * * *")
 }
 ```
+
+Use `sail.ScheduleWithContext` to detect lease loss. Configure lock options before choosing a trigger or calling `RunOnceImmediately()`.
+
+```go
+func ScheduleSettlement(run func(context.Context) error) func() {
+    return sail.ScheduleWithContext("settlement", run).
+        AlignToClock().
+        WithoutOverlappingWithOptions(
+            sail.WithTTL(30*time.Second),
+            sail.WithRenewalInterval(5*time.Second),
+        ).
+        EveryMinute()
+}
+```
+
+- The scheduler uses the client configured with `sail.SetRedisClient(client).ForSchedule()` or the default Redis client. Tasks without overlap protection do not require Redis.
+- Both `WithoutOverlapping()` and `WithoutOverlappingWithOptions()` use RedisLockerV2. If the lock is busy, the scheduler skips the run without queuing it. The lock covers only the execution period, so several runs can complete in the same time window.
+- Pass the callback's `ctx` to database and HTTP calls. Check `context.Cause(ctx)` if the lease is lost. Legacy `func()` callbacks cannot detect lease loss. Protect critical writes with idempotency or version checks.
+- The returned cancel function stops future runs. Active tasks keep renewing their leases until they finish or lose ownership. The scheduler logs callback errors. Manual calls with `mandatory=true` bypass overlap protection.
+
 ### Distributed lock
 ```go
 func UpdateUserBalance() {
@@ -223,6 +256,41 @@ func UpdateUserBalance() {
   ...
 }
 ```
+
+#### RedisLockerV2
+
+V2 uses the client configured with `sail.SetRedisClient(client).ForRedisLocker()`. The default lease lasts 10 seconds. Each acquisition gets a unique owner token. The framework automatically renews leases in batches every second by default for both APIs.
+
+With the callback API, the framework attempts to release the lock when the callback returns or panics. Use `TryWithLock` for a single attempt. It returns `sail.ErrLockNotAcquired` if the lock is busy.
+
+```go
+func WithOrder(ctx context.Context, key string, work func(context.Context) error) error {
+    return sail.RedisLockerV2().WithLock(ctx, key, work,
+        sail.WithTTL(30*time.Second),
+        sail.WithRenewalInterval(5*time.Second),
+        sail.WithAcquireTimeout(2*time.Second))
+}
+```
+
+Group options in a `[]sail.LockOption` slice. Check errors with `errors.Is`, for example `errors.Is(err, sail.ErrLockNotAcquired)`. Other errors include `sail.ErrInvalidLockOptions`, `sail.ErrLockLost`, `sail.ErrLockExpired`, and `sail.ErrLockRenewalFailed`. After a normal release, `lease.Err()` returns `sail.ErrLockReleased`.
+
+To control when the lock is released, use `Acquire` or the single-attempt `TryAcquire`.
+
+```go
+func TryOrder(ctx context.Context, key string, work func(context.Context) error) (err error) {
+    lease, err := sail.RedisLockerV2().TryAcquire(ctx, key)
+    if err != nil {
+        return err
+    }
+    defer func() { err = errors.Join(err, lease.Release()) }()
+    return work(lease.Context())
+}
+```
+
+- `sail.WithAcquireTimeout` limits only the wait for the lock. The parent context covers the entire operation. Waiting methods retry contention every 100 ms by default and return Redis errors immediately.
+- `sail.WithTTL` accepts whole milliseconds with a minimum of 4 ms. The default renewal interval is the smaller of 1 second and TTL/4. Use `sail.WithRenewalInterval` to set an interval from 1 ms to TTL/3.
+- The framework cancels the work context if it cannot confirm renewal, ownership changes, or 80% of the TTL has elapsed since it sent the last successful acquisition or renewal request. Check `context.Cause(ctx)` or `lease.Err()` for the cause. Finish all protected work before the callback returns and releases the lock.
+- Cancellation cannot undo committed writes. Use version checks or idempotency at the resource being updated. Release can fail after the callback succeeds, so do not automatically repeat the operation on a release error.
 
 ## Documentation
 [https://go-sail.dev](https://go-sail.dev)  
@@ -267,8 +335,9 @@ func UpdateUserBalance() {
     - Cancellable
     - Disposable
     - Periodic
+    - Clock-aligned intervals
     - Linux Crontab style
-    - Race Detection
+    - Prevent overlapping runs
 - [x] Telemetry and Observability
   - Call chain tracing
   - Prometheus

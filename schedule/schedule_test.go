@@ -2,13 +2,9 @@ package schedule
 
 import (
 	"fmt"
-	"net"
-	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/keepchen/go-sail/v3/lib/redis"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -18,84 +14,47 @@ func TestGenerateJobNameKey(t *testing.T) {
 }
 
 func TestNewJob(t *testing.T) {
-	t.Run("NewJob", func(t *testing.T) {
-		scheduler := NewJob("NewJob", func() {
-			fmt.Println("NewJob...")
-		})
-		t.Log(scheduler)
-	})
+	scheduler := NewJob(t.Name(), func() {})
+	cancel := scheduler.Every(time.Hour)
+	defer cancel()
+	assert.NotNil(t, scheduler)
 }
 
 func TestJob(t *testing.T) {
-	t.Run("Job", func(t *testing.T) {
-		scheduler := Job("Job", func() {
-			fmt.Println("Job...")
-		})
-		t.Log(scheduler)
-	})
-
-	t.Run("Job-Panic", func(t *testing.T) {
-		assert.Panics(t, func() {
-			scheduler := Job("Job-Panic", func() {
-				fmt.Println("Job-Panic...")
-			})
-			t.Log(scheduler)
-			Job("Job-Panic", func() {
-				fmt.Println("Job-Panic...")
-			})
-
-		})
-	})
+	cancel := Job(t.Name(), func() {}).Every(time.Hour)
+	defer cancel()
+	assert.Panics(t, func() { Job(t.Name(), func() {}) })
 }
 
 func TestJobIsRunning(t *testing.T) {
-	t.Run("JobIsRunning", func(t *testing.T) {
-		Job("JobIsRunning", func() {
-			fmt.Println("JobIsRunning...")
-		})
-		t.Log(JobIsRunning("JobIsRunning"))
-	})
+	cancel := Job(t.Name(), func() {}).Every(time.Hour)
+	defer cancel()
+	assert.False(t, JobIsRunning(t.Name()))
 }
 
 func TestCall(t *testing.T) {
-	t.Run("Call", func(t *testing.T) {
-		Job("Call", func() {
-			fmt.Println("Call...")
-		})
-		Call("Call", false)
-		time.Sleep(time.Second * 2)
-	})
-
-	t.Run("Call-NoExist", func(t *testing.T) {
-		Call("Call-NoExist", false)
-	})
-
-	t.Run("Call-mandatory-true", func(t *testing.T) {
-		Job("Call-mandatory-true", func() {
-			fmt.Println("Call-mandatory-true...")
-		})
-		Call("Call-mandatory-true", true)
-		time.Sleep(time.Second * 2)
-	})
-
-	t.Run("Call-mandatory-false", func(t *testing.T) {
-		Job("Call-mandatory-false", func() {
-			fmt.Println("Call-mandatory-false...")
-		})
-		Call("Call-mandatory-false", false)
-		time.Sleep(time.Second * 2)
-	})
+	calls := 0
+	job := Job(t.Name(), func() { calls++ })
+	Call(t.Name(), true)
+	assert.Equal(t, 1, calls)
+	cancel := job.Every(time.Hour)
+	defer cancel()
+	Call(t.Name(), false)
+	assert.Equal(t, 2, calls)
+	cancel()
+	Call(t.Name(), false)
+	assert.Equal(t, 2, calls)
 }
 
 func TestMustCall(t *testing.T) {
-	t.Run("MustCall", func(t *testing.T) {
-		scheduler := NewJob("MustCall", func() {
-			fmt.Println("MustCall...")
-		})
-		t.Log(scheduler)
-		MustCall("MustCall", true)
-		time.Sleep(time.Second * 2)
-	})
+	calls := 0
+	cancel := NewJob(t.Name(), func() { calls++ }).Every(time.Hour)
+	defer cancel()
+	MustCall(t.Name(), true)
+	MustCall(t.Name(), false)
+	assert.Equal(t, 2, calls)
+	cancel()
+	assert.Panics(t, func() { MustCall(t.Name(), false) })
 }
 
 func TestRunOnceImmediatelyInterval(t *testing.T) {
@@ -111,7 +70,7 @@ func TestRunOnceImmediatelyInterval(t *testing.T) {
 		}).RunOnceImmediately().Every(time.Minute)
 
 		cancel()
-		<-closeChan
+		waitScheduleSignal(t, closeChan)
 		assert.Equal(t, int64(1), atomic.LoadInt64(&counter))
 	})
 }
@@ -129,7 +88,7 @@ func TestRunOnceImmediatelySpecs(t *testing.T) {
 		}).RunOnceImmediately().RunAt(EveryFiveMinute)
 
 		cancel()
-		<-closeChan
+		waitScheduleSignal(t, closeChan)
 		assert.Equal(t, int64(1), atomic.LoadInt64(&counter))
 	})
 }
@@ -147,25 +106,14 @@ func TestRunOnceImmediatelyDelay(t *testing.T) {
 		}).RunOnceImmediately().RunAfter(time.Minute)
 
 		cancel()
-		<-closeChan
+		waitScheduleSignal(t, closeChan)
 		assert.Equal(t, int64(1), atomic.LoadInt64(&counter))
 	})
 }
 
 func TestSetRedisClientOnce(t *testing.T) {
-	t.Run("Run-SetRedisClientOnce", func(t *testing.T) {
-		conn, err := net.Dial("tcp", net.JoinHostPort(sConf.Host, strconv.Itoa(sConf.Port)))
-		if err != nil {
-			return
-		}
-		_ = conn.Close()
-		redisClient, err := redis.New(sConf)
-
-		assert.NoError(t, err)
-
-		SetRedisClientOnce(redisClient)
-		//multiple set will be ignored
-		SetRedisClientOnce(redisClient)
-		SetRedisClientOnce(redisClient)
-	})
+	scheduleRedis(t)
+	first := redisClients[0]
+	SetRedisClientOnce(nil)
+	assert.Same(t, first, redisClients[0])
 }
