@@ -7,7 +7,7 @@ require (
 	github.com/SherClockHolmes/webpush-go v1.4.0
 	github.com/alicebob/miniredis/v2 v2.41.0
 	github.com/gin-contrib/gzip v1.2.11
-	github.com/gin-contrib/pprof v1.5.8
+	github.com/gin-contrib/pprof v1.5.9
 	github.com/gin-gonic/gin v1.12.0
 	github.com/go-playground/assert/v2 v2.2.0
 	github.com/go-redis/redis/v8 v8.11.5
